@@ -1,37 +1,110 @@
-// server.mjs — Step 2 of the PRONOTE dashboard: the weekly timetable page.
+// server.js — PRONOTE dashboard backend.
 //
-// What it does:
-//   1. Logs into PRONOTE with the saved token from credentials.json (run auth-spike.mjs once first)
-//   2. Serves a web page at http://localhost:3000 showing your week, with ‹ prev / next › navigation
-//   3. Caches each week for 10 minutes so we don't hammer PRONOTE
+// Serves a single-page app (see ./public) and a small JSON API on top of PRONOTE:
+//   • POST /api/login      log in with school + username + password
+//   • POST /api/logout     forget the current session
+//   • GET  /api/me         who is logged in (used to decide login vs. dashboard)
+//   • GET  /api/schools    list of supported schools for the login dropdown
+//   • GET  /api/timetable  weekly timetable     (?offset=0)
+//   • GET  /api/grades     marks + averages for the current period
+//   • GET  /api/homework   homework grouped by day (?offset=0)
+//   • GET  /api/exams      upcoming exams (lessons flagged as a test)
 //
-// Run it with:  node server.mjs
-// Stop it with: Ctrl+C in the terminal
+// The password is used once to log in, then thrown away — only the rotating
+// PRONOTE token is kept (in credentials.json) so the server survives a restart.
+//
+// Run it with:  npm start   (or: node server.js)
 
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as pronote from "pawnote";
 
-const CREDS_PATH = new URL("./credentials.json", import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, "public");
+const CREDS_PATH = path.join(__dirname, "credentials.json");
 const PORT = process.env.PORT || 3000;
 const CACHE_MS = 10 * 60 * 1000; // 10 minutes
 
 /* ------------------------------------------------------------------ */
-/* PRONOTE session (token only — never the password)                   */
+/* Schools — the login dropdown reads this. Add more entries here.      */
+/* The `url` is the PRONOTE instance base, ending in /pronote/.         */
+/* ------------------------------------------------------------------ */
+
+const SCHOOLS = {
+  "college-de-la-salle": {
+    name: "Collège De La Salle",
+    url: "https://3010014e.index-education.net/pronote/",
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* PRONOTE session state (one logged-in student at a time)             */
 /* ------------------------------------------------------------------ */
 
 let session = null;
-let loginInFlight = null; // so two requests can't log in at the same time
+let student = null; // { name, className, school, schoolKey }
+let loginInFlight = null;
 
-async function login() {
+function studentFromSession(s, schoolKey) {
+  const me = s.userResource;
+  return {
+    name: me?.name ?? "Élève",
+    className: me?.className ?? null,
+    school: me?.establishmentName ?? SCHOOLS[schoolKey]?.name ?? null,
+    schoolKey: schoolKey ?? null,
+  };
+}
+
+async function loadSaved() {
+  try {
+    return JSON.parse(await readFile(CREDS_PATH, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function save(refresh, deviceUUID, schoolKey) {
+  await writeFile(
+    CREDS_PATH,
+    JSON.stringify({ ...refresh, deviceUUID, schoolKey }, null, 2),
+    "utf8"
+  );
+}
+
+// Log in with a username + password (the password is never stored).
+async function loginWithCredentials({ schoolKey, username, password }) {
+  const school = SCHOOLS[schoolKey];
+  if (!school) throw new Error("Établissement inconnu.");
+
+  const saved = await loadSaved();
+  const deviceUUID = saved?.deviceUUID ?? randomUUID();
+  const s = pronote.createSessionHandle();
+
+  const refresh = await pronote.loginCredentials(s, {
+    url: school.url,
+    kind: pronote.AccountKind.STUDENT,
+    username,
+    password,
+    deviceUUID,
+  });
+
+  await save(refresh, deviceUUID, schoolKey);
+  session = s;
+  student = studentFromSession(s, schoolKey);
+  cache.clear();
+  return student;
+}
+
+// Log in again from the saved token (no password). Used on startup and to
+// recover from an expired session. Returns null if there's nothing saved.
+async function loginWithSavedToken() {
   if (loginInFlight) return loginInFlight;
   loginInFlight = (async () => {
-    let saved;
-    try {
-      saved = JSON.parse(await readFile(CREDS_PATH, "utf8"));
-    } catch {
-      throw new Error("credentials.json not found. Run `node auth-spike.mjs` once, then restart the server.");
-    }
+    const saved = await loadSaved();
+    if (!saved?.token) return null;
     const s = pronote.createSessionHandle();
     const refresh = await pronote.loginToken(s, {
       url: saved.url,
@@ -41,10 +114,10 @@ async function login() {
       deviceUUID: saved.deviceUUID,
       navigatorIdentifier: saved.navigatorIdentifier,
     });
-    // PRONOTE rotates the token on every login — always keep the newest one.
-    await writeFile(CREDS_PATH, JSON.stringify({ ...refresh, deviceUUID: saved.deviceUUID }, null, 2), "utf8");
+    await save(refresh, saved.deviceUUID, saved.schoolKey);
     session = s;
-    return s;
+    student = studentFromSession(s, saved.schoolKey);
+    return student;
   })();
   try {
     return await loginInFlight;
@@ -53,47 +126,94 @@ async function login() {
   }
 }
 
-// Runs a PRONOTE call; if the session died (they expire), logs in again once and retries.
+// Runs a PRONOTE call; if the session died, re-logs in once from the token and
+// retries. Throws AuthError (401) if there's no usable session at all.
+class AuthError extends Error {}
+
 async function withSession(fn) {
-  if (!session) await login();
+  if (!session) {
+    const ok = await loginWithSavedToken().catch(() => null);
+    if (!ok) throw new AuthError("Non connecté.");
+  }
   try {
     return await fn(session);
   } catch (firstError) {
     try {
       session = null;
-      await login();
+      const ok = await loginWithSavedToken();
+      if (!ok) throw new AuthError("Session expirée.");
       return await fn(session);
-    } catch {
+    } catch (retryError) {
+      if (retryError instanceof AuthError) throw retryError;
       throw firstError;
     }
   }
 }
 
 /* ------------------------------------------------------------------ */
-/* Timetable fetching + formatting                                     */
+/* Small formatting helpers                                            */
 /* ------------------------------------------------------------------ */
 
-const cache = new Map(); // weekKey -> { at, payload }
+const cache = new Map(); // key -> { at, payload }
 
 const timeLabel = (d) => d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const dayKey = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+const num = (n) => Number(n).toLocaleString("fr-FR", { maximumFractionDigits: 2 });
+
+const GRADE_LABELS = {
+  "-1": "Erreur",
+  1: "Abs",
+  2: "Disp",
+  3: "N.Not",
+  4: "Inapte",
+  5: "Non rendu",
+  8: "Félicit.",
+};
+
+// A GradeValue is { kind, points }. Turn it into something printable.
+function gradeStr(gv) {
+  if (!gv) return null;
+  if (gv.kind === pronote.GradeKind.Grade) return num(gv.points);
+  if (gv.kind === pronote.GradeKind.AbsentZero || gv.kind === pronote.GradeKind.UnreturnedZero) return "0";
+  return GRADE_LABELS[gv.kind] ?? num(gv.points);
+}
 
 function weekStartFor(offset) {
-  // Window runs Sunday → Saturday so it works for Mon–Fri schools AND Sun–Thu schools.
+  // Sunday → Saturday window so it works for Mon–Fri and Sun–Thu schools alike.
   const d = new Date();
   d.setHours(0, 0, 0, 0);
   d.setDate(d.getDate() - d.getDay() + offset * 7);
   return d;
 }
 
+function stripHtml(s) {
+  if (!s) return "";
+  return String(s)
+    .replace(/<\s*br\s*\/?>/gi, "\n")
+    .replace(/<\/\s*(p|div|li)\s*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/* ------------------------------------------------------------------ */
+/* Timetable                                                           */
+/* ------------------------------------------------------------------ */
+
 async function getWeek(offset) {
   const start = weekStartFor(offset);
-  const key = dayKey(start);
+  const key = `week:${dayKey(start)}`;
 
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_MS) return { ...hit.payload, cached: true };
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.payload;
 
   const end = new Date(start);
   end.setDate(end.getDate() + 7);
@@ -106,14 +226,11 @@ async function getWeek(offset) {
       withPlannedClasses: true,
     });
 
-    // Group lessons by day. All labels are formatted HERE (same timezone as the
-    // data itself) so the browser never has to do any date math.
     const byDay = new Map();
     for (const item of timetable.classes) {
       const k = dayKey(item.startDate);
       if (!byDay.has(k)) byDay.set(k, []);
       byDay.get(k).push({
-        kind: item.is,
         sort: item.startDate.getTime(),
         startLabel: timeLabel(item.startDate),
         endLabel: timeLabel(item.endDate),
@@ -153,261 +270,315 @@ async function getWeek(offset) {
   });
 
   cache.set(key, { at: Date.now(), payload });
-  return { ...payload, cached: false };
+  return payload;
 }
 
 /* ------------------------------------------------------------------ */
-/* The page                                                            */
+/* Grades                                                              */
 /* ------------------------------------------------------------------ */
 
-const PAGE = `<!doctype html>
-<html lang="fr">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Emploi du temps</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&display=swap" rel="stylesheet">
-<style>
-  :root{
-    --paper:#fafbfd; --rule:#c9d6ea; --ink:#1e2a3a; --faded:#5f6f85;
-    --violet:#5b4fc4; --red:#c8453a; --card:#ffffff;
-  }
-  *{box-sizing:border-box}
-  html,body{margin:0}
-  body{
-    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-    color:var(--ink);
-    /* séyès : le quadrillage des copies françaises */
-    background:
-      linear-gradient(90deg, transparent 2.4rem, var(--violet) 2.4rem, var(--violet) calc(2.4rem + 1.5px), transparent calc(2.4rem + 1.5px)),
-      repeating-linear-gradient(to bottom, var(--paper), var(--paper) 30px, var(--rule) 30px, var(--rule) 31px);
-    min-height:100vh;
-  }
-  header{
-    display:flex; align-items:baseline; gap:1rem; flex-wrap:wrap;
-    padding:1.4rem 1.5rem .6rem 3.4rem;
-  }
-  h1{
-    font-family:"Fraunces",Georgia,serif; font-weight:700; font-size:1.9rem;
-    margin:0; letter-spacing:-.02em;
-  }
-  #weekLabel{
-    font-family:"Fraunces",Georgia,serif; font-weight:600; font-size:1.05rem;
-    color:var(--violet);
-  }
-  nav{margin-left:auto; display:flex; gap:.4rem}
-  nav button{
-    font:inherit; font-size:.9rem; color:var(--ink); background:var(--card);
-    border:1px solid var(--rule); border-radius:8px; padding:.4rem .8rem; cursor:pointer;
-  }
-  nav button:hover{border-color:var(--violet); color:var(--violet)}
-  nav button:focus-visible{outline:2px solid var(--violet); outline-offset:2px}
-  main{
-    display:flex; gap:1rem; align-items:flex-start;
-    overflow-x:auto; scroll-snap-type:x proximity;
-    padding:.8rem 1.5rem 2.5rem 3.4rem;
-  }
-  .day{
-    flex:0 0 270px; scroll-snap-align:start;
-    opacity:0; transform:translateY(8px); animation:rise .35s ease forwards;
-  }
-  @keyframes rise{to{opacity:1; transform:none}}
-  @media (prefers-reduced-motion: reduce){ .day{animation:none; opacity:1; transform:none} }
-  .day h2{
-    font-family:"Fraunces",Georgia,serif; font-weight:600; font-size:1.02rem;
-    margin:0 0 .55rem; padding-bottom:.3rem; border-bottom:2px solid var(--rule);
-  }
-  .day.today h2{border-bottom-color:var(--violet)}
-  .eyebrow{
-    display:block; font-family:inherit; font-size:.66rem; font-weight:600;
-    letter-spacing:.12em; text-transform:uppercase; color:var(--violet);
-  }
-  .lesson{
-    display:flex; gap:.7rem; background:var(--card);
-    border:1px solid var(--rule); border-left:4px solid var(--accent,var(--rule));
-    border-radius:10px; padding:.55rem .7rem; margin-bottom:.55rem;
-  }
-  .lesson.off{opacity:.55}
-  .when{
-    flex:0 0 3.1rem; font-size:.78rem; color:var(--faded);
-    font-variant-numeric:tabular-nums; line-height:1.5; padding-top:.1rem;
-  }
-  .what{min-width:0}
-  .subject{font-weight:600; font-size:.95rem; line-height:1.3}
-  .off .subject{text-decoration:line-through}
-  .meta{font-size:.8rem; color:var(--faded); margin-top:.12rem}
-  .badge{
-    display:inline-block; font-size:.64rem; font-weight:700; letter-spacing:.08em;
-    border-radius:99px; padding:.12rem .5rem; margin-top:.35rem; margin-right:.3rem;
-  }
-  .badge.cancel{color:#fff; background:var(--red)}
-  .badge.test{color:#fff; background:var(--violet)}
-  .empty,.error{
-    margin:3rem auto; max-width:32rem; text-align:center;
-    font-family:"Fraunces",Georgia,serif; font-size:1.2rem; color:var(--faded);
-  }
-  .error{color:var(--red); font-family:inherit; font-size:.95rem; text-align:left;
-    background:var(--card); border:1px solid var(--red); border-radius:10px; padding:1rem 1.2rem}
-  .error code{background:var(--paper); padding:.1rem .35rem; border-radius:5px}
-</style>
-</head>
-<body>
-<header>
-  <h1>Emploi du temps</h1>
-  <span id="weekLabel"></span>
-  <nav>
-    <button id="prev" aria-label="Semaine précédente">‹</button>
-    <button id="todayBtn">Aujourd'hui</button>
-    <button id="next" aria-label="Semaine suivante">›</button>
-  </nav>
-</header>
-<main id="main"></main>
-<script>
-(function () {
-  var offset = 0;
-  var main = document.getElementById("main");
-  var weekLabel = document.getElementById("weekLabel");
+function gradesPeriod(s) {
+  const tab = s.userResource?.tabs?.get(pronote.TabLocation.Grades);
+  if (!tab) throw new Error("L'onglet Notes n'est pas disponible pour ce compte.");
+  return tab.defaultPeriod ?? tab.periods?.[0] ?? null;
+}
 
-  function el(tag, cls, text) {
-    var node = document.createElement(tag);
-    if (cls) node.className = cls;
-    if (text != null) node.textContent = text;
-    return node;
-  }
+async function getGrades() {
+  const key = "grades";
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.payload;
 
-  function render(data) {
-    weekLabel.textContent = data.weekLabel;
-    main.textContent = "";
+  const payload = await withSession(async (s) => {
+    const period = gradesPeriod(s);
+    if (!period) throw new Error("Aucune période de notes trouvée.");
+    const overview = await pronote.gradesOverview(s, period);
 
-    if (!data.days.length) {
-      main.appendChild(el("p", "empty", "Pas de cours cette semaine."));
-      return;
+    const subjects = (overview.subjectsAverages ?? []).map((a) => ({
+      subject: a.subject?.name ?? "Matière",
+      color: a.backgroundColor || null,
+      student: gradeStr(a.student),
+      classAverage: gradeStr(a.class_average),
+      min: gradeStr(a.min),
+      max: gradeStr(a.max),
+      outOf: gradeStr(a.outOf),
+    }));
+
+    const grades = (overview.grades ?? [])
+      .map((g) => ({
+        id: g.id,
+        subject: g.subject?.name ?? "Matière",
+        sort: g.date instanceof Date ? g.date.getTime() : 0,
+        date: g.date instanceof Date
+          ? cap(g.date.toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" }))
+          : "",
+        value: gradeStr(g.value),
+        outOf: gradeStr(g.outOf),
+        coefficient: g.coefficient ?? 1,
+        average: gradeStr(g.average),
+        min: gradeStr(g.min),
+        max: gradeStr(g.max),
+        comment: g.comment || "",
+        isBonus: g.isBonus === true,
+        isOptional: g.isOptional === true,
+      }))
+      .sort((a, b) => b.sort - a.sort);
+
+    return {
+      period: period.name ?? "Période en cours",
+      overallAverage: gradeStr(overview.overallAverage),
+      classAverage: gradeStr(overview.classAverage),
+      subjects,
+      grades,
+    };
+  });
+
+  cache.set(key, { at: Date.now(), payload });
+  return payload;
+}
+
+/* ------------------------------------------------------------------ */
+/* Homework                                                            */
+/* ------------------------------------------------------------------ */
+
+const DIFFICULTY = { 0: null, 1: "Facile", 2: "Moyen", 3: "Difficile" };
+
+async function getHomework(offset) {
+  const start = weekStartFor(offset);
+  const key = `hw:${dayKey(start)}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.payload;
+
+  const end = new Date(start);
+  end.setDate(end.getDate() + 7);
+
+  const payload = await withSession(async (s) => {
+    const assignments = await pronote.assignmentsFromIntervals(s, start, end);
+
+    const byDay = new Map();
+    for (const a of assignments) {
+      const due = a.deadline instanceof Date ? a.deadline : new Date(a.deadline);
+      const k = dayKey(due);
+      if (!byDay.has(k)) byDay.set(k, []);
+      byDay.get(k).push({
+        id: a.id,
+        subject: a.subject?.name ?? "Matière",
+        color: a.backgroundColor || null,
+        description: stripHtml(a.description),
+        done: a.done === true,
+        difficulty: DIFFICULTY[a.difficulty] ?? null,
+        attachments: (a.attachments ?? []).map((at) => at.name).filter(Boolean),
+        sort: due.getTime(),
+      });
     }
 
-    var todayCol = null;
-    data.days.forEach(function (day, i) {
-      var col = el("section", "day" + (day.isToday ? " today" : ""));
-      col.style.animationDelay = (i * 70) + "ms";
-
-      var h2 = el("h2");
-      if (day.isToday) h2.appendChild(el("span", "eyebrow", "Aujourd'hui"));
-      h2.appendChild(document.createTextNode(day.label));
-      col.appendChild(h2);
-
-      day.items.forEach(function (it) {
-        var card = el("article", "lesson" + (it.canceled ? " off" : ""));
-        if (it.color) card.style.setProperty("--accent", it.color);
-
-        var when = el("div", "when");
-        when.appendChild(el("div", null, it.startLabel));
-        when.appendChild(el("div", null, it.endLabel));
-        card.appendChild(when);
-
-        var what = el("div", "what");
-        what.appendChild(el("div", "subject", it.subject));
-        var metaParts = [];
-        if (it.rooms.length) metaParts.push("salle " + it.rooms.join(", "));
-        if (it.teachers.length) metaParts.push(it.teachers.join(", "));
-        if (metaParts.length) what.appendChild(el("div", "meta", metaParts.join(" · ")));
-        if (it.canceled) what.appendChild(el("span", "badge cancel", it.status || "Annulé"));
-        if (it.test) what.appendChild(el("span", "badge test", "Contrôle"));
-        card.appendChild(what);
-
-        col.appendChild(card);
-      });
-
-      main.appendChild(col);
-      if (day.isToday) todayCol = col;
+    const todayKey = dayKey(new Date());
+    const days = [...byDay.keys()].sort().map((k) => {
+      const [y, m, d] = k.split("-").map(Number);
+      const date = new Date(y, m - 1, d);
+      return {
+        date: k,
+        label: cap(date.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" })),
+        isToday: k === todayKey,
+        items: byDay.get(k).sort((a, b) => a.sort - b.sort),
+      };
     });
 
-    if (todayCol && offset === 0) {
-      todayCol.scrollIntoView({ inline: "start", block: "nearest" });
-      window.scrollTo(0, 0);
-    }
-  }
+    const last = new Date(start);
+    last.setDate(last.getDate() + 6);
+    const weekLabel =
+      start.toLocaleDateString("fr-FR", { day: "numeric", month: "long" }) +
+      " → " +
+      last.toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" });
 
-  function showError(message) {
-    main.textContent = "";
-    var box = el("div", "error");
-    box.appendChild(el("div", null, "Connexion à PRONOTE impossible."));
-    var fix = el("div");
-    fix.style.marginTop = ".5rem";
-    fix.appendChild(document.createTextNode("Dans le terminal : lance "));
-    fix.appendChild(el("code", null, "node auth-spike.mjs"));
-    fix.appendChild(document.createTextNode(" puis redémarre le serveur. Détail : " + message));
-    box.appendChild(fix);
-    main.appendChild(box);
-  }
+    return { offset, weekLabel, days };
+  });
 
-  function load() {
-    main.textContent = "";
-    main.appendChild(el("p", "empty", "Chargement…"));
-    fetch("/api/timetable?offset=" + offset)
-      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-      .then(function (res) {
-        if (!res.ok) { showError(res.j.error || "erreur inconnue"); return; }
-        render(res.j);
-      })
-      .catch(function (e) { showError(String(e)); });
-  }
-
-  document.getElementById("prev").onclick = function () { offset -= 1; load(); };
-  document.getElementById("next").onclick = function () { offset += 1; load(); };
-  document.getElementById("todayBtn").onclick = function () { offset = 0; load(); };
-
-  load();
-})();
-</script>
-</body>
-</html>`;
+  cache.set(key, { at: Date.now(), payload });
+  return payload;
+}
 
 /* ------------------------------------------------------------------ */
-/* HTTP server                                                         */
+/* Exams — lessons flagged as a test across the next few weeks         */
+/* ------------------------------------------------------------------ */
+
+async function getExams() {
+  const key = "exams";
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.payload;
+
+  const weeks = await Promise.all([0, 1, 2, 3].map((o) => getWeek(o)));
+  const todayKey = dayKey(new Date());
+
+  const exams = [];
+  for (const w of weeks) {
+    for (const day of w.days) {
+      if (day.date < todayKey) continue;
+      for (const it of day.items) {
+        if (!it.test || it.canceled) continue;
+        exams.push({
+          date: day.date,
+          dayLabel: day.label,
+          isToday: day.date === todayKey,
+          startLabel: it.startLabel,
+          endLabel: it.endLabel,
+          subject: it.subject,
+          teachers: it.teachers,
+          rooms: it.rooms,
+          color: it.color,
+        });
+      }
+    }
+  }
+  exams.sort((a, b) => (a.date + a.startLabel).localeCompare(b.date + b.startLabel));
+
+  const payload = { exams };
+  cache.set(key, { at: Date.now(), payload });
+  return payload;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+};
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return {};
+  }
+}
+
+async function serveStatic(req, res, pathname) {
+  let rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const filePath = path.join(PUBLIC_DIR, rel);
+  // Stay inside public/.
+  if (!filePath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
+  try {
+    const info = await stat(filePath);
+    if (info.isDirectory()) throw new Error("dir");
+    const data = await readFile(filePath);
+    res.writeHead(200, { "content-type": MIME[path.extname(filePath)] || "application/octet-stream" });
+    res.end(data);
+  } catch {
+    // Unknown path → hand back the app shell so client routing can take over.
+    try {
+      const data = await readFile(path.join(PUBLIC_DIR, "index.html"));
+      res.writeHead(200, { "content-type": MIME[".html"] });
+      res.end(data);
+    } catch {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+    }
+  }
+}
+
+function explainLoginError(error) {
+  if (error instanceof pronote.BadCredentialsError) return "Identifiant ou mot de passe incorrect.";
+  if (error instanceof pronote.SecurityError)
+    return "Votre établissement demande une étape de sécurité supplémentaire (PIN / double authentification).";
+  if (error instanceof pronote.RateLimitedError || error instanceof pronote.SuspendedIPError)
+    return "Trop de tentatives. Patientez quelques minutes puis réessayez.";
+  return error?.message ?? "Connexion impossible.";
+}
+
+/* ------------------------------------------------------------------ */
+/* Router                                                              */
 /* ------------------------------------------------------------------ */
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
+  const { pathname } = url;
 
-  if (url.pathname === "/") {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(PAGE);
-    return;
-  }
+  try {
+    // ---- API ----
+    if (pathname.startsWith("/api/")) {
+      if (pathname === "/api/schools") {
+        return sendJson(res, 200, {
+          schools: Object.entries(SCHOOLS).map(([key, v]) => ({ key, name: v.name })),
+        });
+      }
 
-  if (url.pathname === "/api/timetable") {
-    try {
+      if (pathname === "/api/me") {
+        if (!session) await loginWithSavedToken().catch(() => null);
+        return sendJson(res, 200, { authenticated: Boolean(session), student });
+      }
+
+      if (pathname === "/api/login" && req.method === "POST") {
+        const body = await readBody(req);
+        const schoolKey = String(body.school || "").trim();
+        const username = String(body.username || "").trim();
+        const password = String(body.password || "");
+        if (!schoolKey || !username || !password) {
+          return sendJson(res, 400, { error: "Veuillez remplir tous les champs." });
+        }
+        try {
+          const me = await loginWithCredentials({ schoolKey, username, password });
+          return sendJson(res, 200, { ok: true, student: me });
+        } catch (error) {
+          return sendJson(res, 401, { error: explainLoginError(error) });
+        }
+      }
+
+      if (pathname === "/api/logout" && req.method === "POST") {
+        session = null;
+        student = null;
+        cache.clear();
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Everything below needs a session.
       const offset = Math.max(-52, Math.min(52, parseInt(url.searchParams.get("offset") || "0", 10) || 0));
-      const data = await getWeek(offset);
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(data));
-    } catch (error) {
-      res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: error?.message ?? String(error) }));
+      let data;
+      if (pathname === "/api/timetable") data = await getWeek(offset);
+      else if (pathname === "/api/grades") data = await getGrades();
+      else if (pathname === "/api/homework") data = await getHomework(offset);
+      else if (pathname === "/api/exams") data = await getExams();
+      else return sendJson(res, 404, { error: "Not found" });
+
+      return sendJson(res, 200, data);
     }
-    return;
-  }
 
-  if (url.pathname === "/favicon.ico") {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
+    if (pathname === "/favicon.ico") {
+      return serveStatic(req, res, "/favicon.svg");
+    }
 
-  res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-  res.end("Not found");
+    // ---- Static SPA ----
+    return await serveStatic(req, res, pathname);
+  } catch (error) {
+    if (error instanceof AuthError) return sendJson(res, 401, { error: error.message });
+    return sendJson(res, 500, { error: error?.message ?? String(error) });
+  }
 });
 
-try {
-  await login();
-  const me = session.userResource;
-  console.log(`✔ Connecté : ${me.name}${me.className ? ` (${me.className})` : ""}`);
-} catch (error) {
-  console.error(`✘ ${error?.message ?? error}`);
-  process.exit(1);
-}
+// Try a silent token login on startup (nice, not required).
+loginWithSavedToken()
+  .then((me) => {
+    if (me) console.log(`✔ Session restaurée : ${me.name}${me.className ? ` (${me.className})` : ""}`);
+    else console.log("ℹ Aucune session enregistrée — connexion via la page de login.");
+  })
+  .catch((e) => console.log(`ℹ Pas de session restaurée (${e?.message ?? e}).`));
 
 server.listen(PORT, () => {
-  console.log(`✔ Serveur lancé sur le port ${PORT}`);
-  console.log(`→ Dans Codespaces : clique sur la notification "Open in Browser", ou onglet PORTS → icône 🌐`);
+  console.log(`✔ Serveur lancé sur http://localhost:${PORT}`);
 });

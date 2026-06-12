@@ -1,0 +1,17 @@
+{
+  "name": "pronote-dashboard",
+  "version": "1.0.0",
+  "description": "A clean Apple/Notion-style dashboard for PRONOTE: timetable, grades, homework and exams.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "auth": "node auth-spike.js"
+  },
+  "dependencies": {
+    "pawnote": "^1.6.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
